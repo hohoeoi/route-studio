@@ -142,7 +142,6 @@
     from: {name: "OSAKA", lat: 34.7025, lon: 135.4959, idx: null}, to: {name: "KUSHIMOTO", lat: 33.4753, lon: 135.7811, idx: null},
     shape: "curve-r", zoom: "auto", zmode: "after", place: "cm", move: 3, hold: 1.5, res: "1920x1080", size: 1, style: "auto",
     boil: true, dot: "#ffffff", line: "#ffffff", dash: false, head: true, stops: true, smooth: 0,
-    bgOn: false, bgCol: "#000000", bgAlpha: 0.5,  // colour behind the map (PNG export is otherwise transparent)
     feaOn: false, fea: 80,                     // soft edge around the whole picture, px at 1080p
     vias: [],                                  // stops in between: [{name, lat, lon, idx}] (idx = tab 1 stop, or null)
   };
@@ -417,21 +416,16 @@
   }
   const col = (c, d) => /^#[0-9a-f]{6}$/i.test(c) ? c : d;
   const pop = (t, t0) => { const d = (t - t0) / 0.4; return d <= 0 ? 0 : d < 0.7 ? Math.min(1, d) * 1.25 : 1 + 0.25 * Math.max(0, 1 - (d - 0.7) / 0.3); };
-  // background colour and feathered edge: the map is drawn on its own transparent layer first,
-  // then the colour goes under it and the edge mask is cut out of both
+  // feathered edge: the map is drawn on its own transparent layer first, then the edge mask is cut out of it
   let layer = null, mask = null, maskKey = "";
   function draw(ctx, sc, t, frameNo, bg) {
-    if (!opt.bgOn && !(opt.feaOn && +opt.fea > 0)) return drawCore(ctx, sc, t, frameNo, bg);
+    if (!(opt.feaOn && +opt.fea > 0)) return drawCore(ctx, sc, t, frameNo, bg);
     const {W, H} = sc;
     if (!layer || layer.width !== W || layer.height !== H) layer = new OffscreenCanvas(W, H);
     const lc = layer.getContext("2d");
     lc.setTransform(1, 0, 0, 1, 0, 0); lc.globalAlpha = 1; lc.globalCompositeOperation = "source-over";
     drawCore(lc, sc, t, frameNo, null);
-    if (opt.bgOn) {
-      lc.globalCompositeOperation = "destination-over"; lc.globalAlpha = Math.max(0, Math.min(1, +opt.bgAlpha));
-      lc.fillStyle = col(opt.bgCol, "#000000"); lc.fillRect(0, 0, W, H); lc.globalAlpha = 1;
-    }
-    if (opt.feaOn && +opt.fea > 0) {
+    {
       const f = Math.min(+opt.fea * sc.s, Math.min(W, H) * 0.45), key = [W, H, f].join();
       if (key !== maskKey) {
         mask = new OffscreenCanvas(W, H); const mc = mask.getContext("2d");
@@ -759,10 +753,8 @@
     $("rmSize").value = opt.size; $("rmSizeVal").textContent = (+opt.size).toFixed(1) + "×"; $("rmStyle").value = opt.style;
     $("rmLine").value = opt.line; $("rmDot").value = opt.dot; $("rmDash").checked = opt.dash; $("rmHead").checked = opt.head;
     $("rmStops").checked = opt.stops; $("rmBoil").checked = opt.boil; $("rmSmooth").value = String(opt.smooth || 0);
-    $("rmBgOn").checked = !!opt.bgOn; $("rmBgCol").value = col(opt.bgCol, "#000000"); $("rmBgAlpha").value = Math.round(+opt.bgAlpha * 100);
-    $("rmFeaOn").checked = !!opt.feaOn; $("rmFea").value = +opt.fea;
-    $("rmBgCol").disabled = $("rmBgAlpha").disabled = !opt.bgOn; $("rmFea").disabled = !opt.feaOn;
-    $("rmBgAlphaVal").textContent = Math.round(+opt.bgAlpha * 100) + "%"; $("rmFeaVal").textContent = (+opt.fea) + "px";
+    $("rmFeaOn").checked = !!opt.feaOn; $("rmFea").value = +opt.fea; $("rmFea").disabled = !opt.feaOn;
+    $("rmFeaVal").textContent = (+opt.fea) + "px";
   }
   function changed() { save(opt); if (!playing) preview(Math.min(cur || 99, 99)); }
 
@@ -818,9 +810,6 @@
           <label class="check"><input type="checkbox" id="rmBoil"> 선 떨림 (손그림 느낌)</label>
         </div>
         <div class="bar">
-          <label class="check"><input type="checkbox" id="rmBgOn"> 배경 색 채우기</label>
-          <label class="f" style="width:70px">배경 색<input type="color" id="rmBgCol" style="height:var(--h);padding:2px;width:100%"></label>
-          <label class="f" style="width:170px">배경 불투명도 <span class="mono" id="rmBgAlphaVal"></span><input type="range" id="rmBgAlpha" min="0" max="100" step="1"></label>
           <label class="check"><input type="checkbox" id="rmFeaOn"> 가장자리 페더</label>
           <label class="f" style="width:190px">페더 크기 <span class="mono" id="rmFeaVal"></span><input type="range" id="rmFea" min="0" max="400" step="5"></label>
         </div>
@@ -834,7 +823,7 @@
           <button id="rmPng">PNG 시퀀스 (투명 배경)</button>
           <button id="rmMp4" class="primary">MP4 저장 (검은 배경)</button>
         </div>
-        <p class="hint">배경 색·페더는 PNG 시퀀스(투명 배경)에서 그대로 살아납니다. 페더 크기는 1080p 기준 픽셀이며 지도·선·글자까지 가장자리에서 부드럽게 사라집니다. MP4는 검은 배경 위에 합쳐지므로, 색 배경을 쓸 때는 PNG 시퀀스를 권합니다.<br>MP4: 프리미어에서 혼합 모드를 '스크린'으로 바꾸면 검은 배경이 사라집니다. 선 색을 흰색이 아닌 색으로 바꾸면 스크린 모드에서 배경 영상과 섞여 밝게 보일 수 있으니, 색을 그대로 살리려면 PNG 시퀀스를 쓰세요.</p>
+        <p class="hint">가장자리 페더: 크기는 1080p 기준 픽셀이며 지도·선·글자까지 가장자리에서 부드럽게 사라집니다 (PNG 시퀀스는 투명하게, MP4는 검은색으로).<br>MP4: 프리미어에서 혼합 모드를 '스크린'으로 바꾸면 검은 배경이 사라집니다. 선 색을 흰색이 아닌 색으로 바꾸면 스크린 모드에서 배경 영상과 섞여 밝게 보일 수 있으니, 색을 그대로 살리려면 PNG 시퀀스를 쓰세요.</p>
         <div id="rmStatus" style="white-space:pre-wrap;margin-top:10px;font-size:12.5px"></div>
       </section>`;
     ($("t4") || $("t3")).after(tab);
@@ -877,9 +866,6 @@
     $("rmHead").onchange = e => { opt.head = e.target.checked; changed(); };
     $("rmStops").onchange = e => { opt.stops = e.target.checked; changed(); };
     $("rmBoil").onchange = e => { opt.boil = e.target.checked; changed(); };
-    $("rmBgOn").onchange = e => { opt.bgOn = e.target.checked; fill(); changed(); };
-    $("rmBgCol").oninput = e => { opt.bgCol = e.target.value; changed(); };
-    $("rmBgAlpha").oninput = e => { opt.bgAlpha = +e.target.value / 100; fill(); changed(); };
     $("rmFeaOn").onchange = e => { opt.feaOn = e.target.checked; fill(); changed(); };
     $("rmFea").oninput = e => { opt.fea = +e.target.value; fill(); changed(); };
     $("rmPlay").onclick = play;
