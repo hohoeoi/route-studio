@@ -142,6 +142,8 @@
     from: {name: "OSAKA", lat: 34.7025, lon: 135.4959, idx: null}, to: {name: "KUSHIMOTO", lat: 33.4753, lon: 135.7811, idx: null},
     shape: "curve-r", zoom: "auto", zmode: "after", place: "cm", move: 3, hold: 1.5, res: "1920x1080", size: 1, style: "auto",
     boil: true, dot: "#ffffff", line: "#ffffff", dash: false, head: true, stops: true, smooth: 0,
+    bgOn: false, bgCol: "#000000", bgAlpha: 0.5,  // colour behind the map (PNG export is otherwise transparent)
+    feaOn: false, fea: 80,                     // soft edge around the whole picture, px at 1080p
     vias: [],                                  // stops in between: [{name, lat, lon, idx}] (idx = tab 1 stop, or null)
   };
   const VIA = {name: "", lat: 0, lon: 0, idx: null};
@@ -415,7 +417,35 @@
   }
   const col = (c, d) => /^#[0-9a-f]{6}$/i.test(c) ? c : d;
   const pop = (t, t0) => { const d = (t - t0) / 0.4; return d <= 0 ? 0 : d < 0.7 ? Math.min(1, d) * 1.25 : 1 + 0.25 * Math.max(0, 1 - (d - 0.7) / 0.3); };
+  // background colour and feathered edge: the map is drawn on its own transparent layer first,
+  // then the colour goes under it and the edge mask is cut out of both
+  let layer = null, mask = null, maskKey = "";
   function draw(ctx, sc, t, frameNo, bg) {
+    if (!opt.bgOn && !(opt.feaOn && +opt.fea > 0)) return drawCore(ctx, sc, t, frameNo, bg);
+    const {W, H} = sc;
+    if (!layer || layer.width !== W || layer.height !== H) layer = new OffscreenCanvas(W, H);
+    const lc = layer.getContext("2d");
+    lc.setTransform(1, 0, 0, 1, 0, 0); lc.globalAlpha = 1; lc.globalCompositeOperation = "source-over";
+    drawCore(lc, sc, t, frameNo, null);
+    if (opt.bgOn) {
+      lc.globalCompositeOperation = "destination-over"; lc.globalAlpha = Math.max(0, Math.min(1, +opt.bgAlpha));
+      lc.fillStyle = col(opt.bgCol, "#000000"); lc.fillRect(0, 0, W, H); lc.globalAlpha = 1;
+    }
+    if (opt.feaOn && +opt.fea > 0) {
+      const f = Math.min(+opt.fea * sc.s, Math.min(W, H) * 0.45), key = [W, H, f].join();
+      if (key !== maskKey) {
+        mask = new OffscreenCanvas(W, H); const mc = mask.getContext("2d");
+        mc.filter = `blur(${f / 2}px)`; mc.fillStyle = "#fff"; mc.fillRect(f, f, W - 2 * f, H - 2 * f); maskKey = key;
+      }
+      lc.globalCompositeOperation = "destination-in"; lc.drawImage(mask, 0, 0);
+    }
+    lc.globalCompositeOperation = "source-over";
+    ctx.save();
+    if (bg === null) ctx.clearRect(0, 0, W, H); else { ctx.fillStyle = bg || "#000"; ctx.fillRect(0, 0, W, H); }
+    ctx.drawImage(layer, 0, 0);
+    ctx.restore();
+  }
+  function drawCore(ctx, sc, t, frameNo, bg) {
     const {s} = sc, v = opt.boil ? Math.floor(frameNo / 3) % 3 : 0, tm = times(sc, opt);
     ctx.save();
     ctx.fillStyle = bg || "#000"; if (bg === null) ctx.clearRect(0, 0, sc.W, sc.H); else ctx.fillRect(0, 0, sc.W, sc.H);
@@ -729,6 +759,10 @@
     $("rmSize").value = opt.size; $("rmSizeVal").textContent = (+opt.size).toFixed(1) + "×"; $("rmStyle").value = opt.style;
     $("rmLine").value = opt.line; $("rmDot").value = opt.dot; $("rmDash").checked = opt.dash; $("rmHead").checked = opt.head;
     $("rmStops").checked = opt.stops; $("rmBoil").checked = opt.boil; $("rmSmooth").value = String(opt.smooth || 0);
+    $("rmBgOn").checked = !!opt.bgOn; $("rmBgCol").value = col(opt.bgCol, "#000000"); $("rmBgAlpha").value = Math.round(+opt.bgAlpha * 100);
+    $("rmFeaOn").checked = !!opt.feaOn; $("rmFea").value = +opt.fea;
+    $("rmBgCol").disabled = $("rmBgAlpha").disabled = !opt.bgOn; $("rmFea").disabled = !opt.feaOn;
+    $("rmBgAlphaVal").textContent = Math.round(+opt.bgAlpha * 100) + "%"; $("rmFeaVal").textContent = (+opt.fea) + "px";
   }
   function changed() { save(opt); if (!playing) preview(Math.min(cur || 99, 99)); }
 
@@ -783,6 +817,13 @@
           <label class="check"><input type="checkbox" id="rmStops"> 중간 정차 지점 표시 (1번 탭 경로일 때)</label>
           <label class="check"><input type="checkbox" id="rmBoil"> 선 떨림 (손그림 느낌)</label>
         </div>
+        <div class="bar">
+          <label class="check"><input type="checkbox" id="rmBgOn"> 배경 색 채우기</label>
+          <label class="f" style="width:70px">배경 색<input type="color" id="rmBgCol" style="height:var(--h);padding:2px;width:100%"></label>
+          <label class="f" style="width:170px">배경 불투명도 <span class="mono" id="rmBgAlphaVal"></span><input type="range" id="rmBgAlpha" min="0" max="100" step="1"></label>
+          <label class="check"><input type="checkbox" id="rmFeaOn"> 가장자리 페더</label>
+          <label class="f" style="width:190px">페더 크기 <span class="mono" id="rmFeaVal"></span><input type="range" id="rmFea" min="0" max="400" step="5"></label>
+        </div>
         <p class="hint">이 탭을 열면 1번 탭의 정차 지점이 자동으로 출발·경유지·도착 항목으로 하나씩 채워집니다 (1번 탭 경로가 바뀌었을 때만). 경유지: 출발과 도착 사이에 거쳐 가는 곳을 순서대로 넣으면 선이 그 점들을 차례로 지나가고, 선이 닿을 때 점과 이름이 나타납니다. '1번 탭 경로 따라가기'에서는 경유지를 1번 탭 정차 지점에서 고르면 그 구간의 실제 경로를 따라갑니다 (직접 좌표를 넣은 구간은 직선).<br>배경 지도는 '4. 지명 소개'와 같은 Natural Earth 윤곽선입니다. '1번 탭 경로 따라가기'는 1번 탭에서 만든 경로를 쓰며, 출발·도착을 정차 지점 목록에서 고르면 그 사이 구간만 그립니다 (Google 경로로 만든 구간은 실제 선로·도로 모양).</p>
       </section>
       <section>
@@ -793,7 +834,7 @@
           <button id="rmPng">PNG 시퀀스 (투명 배경)</button>
           <button id="rmMp4" class="primary">MP4 저장 (검은 배경)</button>
         </div>
-        <p class="hint">MP4: 프리미어에서 혼합 모드를 '스크린'으로 바꾸면 검은 배경이 사라집니다. 선 색을 흰색이 아닌 색으로 바꾸면 스크린 모드에서 배경 영상과 섞여 밝게 보일 수 있으니, 색을 그대로 살리려면 PNG 시퀀스를 쓰세요.</p>
+        <p class="hint">배경 색·페더는 PNG 시퀀스(투명 배경)에서 그대로 살아납니다. 페더 크기는 1080p 기준 픽셀이며 지도·선·글자까지 가장자리에서 부드럽게 사라집니다. MP4는 검은 배경 위에 합쳐지므로, 색 배경을 쓸 때는 PNG 시퀀스를 권합니다.<br>MP4: 프리미어에서 혼합 모드를 '스크린'으로 바꾸면 검은 배경이 사라집니다. 선 색을 흰색이 아닌 색으로 바꾸면 스크린 모드에서 배경 영상과 섞여 밝게 보일 수 있으니, 색을 그대로 살리려면 PNG 시퀀스를 쓰세요.</p>
         <div id="rmStatus" style="white-space:pre-wrap;margin-top:10px;font-size:12.5px"></div>
       </section>`;
     ($("t4") || $("t3")).after(tab);
@@ -836,6 +877,11 @@
     $("rmHead").onchange = e => { opt.head = e.target.checked; changed(); };
     $("rmStops").onchange = e => { opt.stops = e.target.checked; changed(); };
     $("rmBoil").onchange = e => { opt.boil = e.target.checked; changed(); };
+    $("rmBgOn").onchange = e => { opt.bgOn = e.target.checked; fill(); changed(); };
+    $("rmBgCol").oninput = e => { opt.bgCol = e.target.value; changed(); };
+    $("rmBgAlpha").oninput = e => { opt.bgAlpha = +e.target.value / 100; fill(); changed(); };
+    $("rmFeaOn").onchange = e => { opt.feaOn = e.target.checked; fill(); changed(); };
+    $("rmFea").oninput = e => { opt.fea = +e.target.value; fill(); changed(); };
     $("rmPlay").onclick = play;
     $("rmScrub").oninput = e => { playing = false; $("rmPlay").textContent = "▶ 재생"; preview(+e.target.value); };
     $("rmMp4").onclick = exportMp4; $("rmPng").onclick = exportPng;
