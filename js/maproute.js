@@ -81,6 +81,7 @@
     return RS.fonts ? RS.fonts.css(size, lang, "Bold") : `700 ${size}px "Nanum Myeongjo", "Noto Sans JP", "Malgun Gothic", sans-serif`;
   }
   const ease = t => { t = Math.min(1, Math.max(0, t)); return t * t * (3 - 2 * t); };
+  const easeInv = y => { let lo = 0, hi = 1; for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (ease(m) < y) lo = m; else hi = m; } return (lo + hi) / 2; };
   function stroke(ctx, L, upto) {
     if (upto <= 0 || L.p.length < 2) return;
     ctx.beginPath(); ctx.moveTo(L.p[0][0], L.p[0][1]);
@@ -141,11 +142,14 @@
     from: {name: "OSAKA", lat: 34.7025, lon: 135.4959, idx: null}, to: {name: "KUSHIMOTO", lat: 33.4753, lon: 135.7811, idx: null},
     shape: "curve-r", zoom: "auto", zmode: "after", place: "cm", move: 3, hold: 1.5, res: "1920x1080", size: 1, style: "auto",
     boil: true, dot: "#ffffff", line: "#ffffff", dash: false, head: true, stops: true, smooth: 0,
+    vias: [],                                  // stops in between: [{name, lat, lon, idx}] (idx = tab 1 stop, or null)
   };
+  const VIA = {name: "", lat: 0, lon: 0, idx: null};
   const load = () => {
     try {
       const raw = JSON.parse(localStorage.getItem("rs.route") || "{}"), o = Object.assign({}, DEF, raw);
       o.from = Object.assign({}, DEF.from, raw.from || {}); o.to = Object.assign({}, DEF.to, raw.to || {});
+      o.vias = Array.isArray(raw.vias) ? raw.vias.filter(v => v && isFinite(+v.lat) && isFinite(+v.lon)).map(v => Object.assign({}, VIA, v)) : [];
       return o;
     } catch (e) { return JSON.parse(JSON.stringify(DEF)); }
   };
@@ -155,10 +159,9 @@
   // ------------------------------------------------------------ route geometry ([lat, lon] lists)
   const proj = () => (RS.app && RS.app.C && RS.app.C()) || null;
   // "project": follow tab 1's route between the two chosen stops (real track shape where the segment has one)
-  function projectChain(o) {
+  function projectChain(a, b) {
     const C = proj(), st = (C && C.stations) || [], sg = (C && C.segments) || [];
-    if (st.length < 2) return null;
-    let a = Number.isInteger(o.from.idx) ? o.from.idx : 0, b = Number.isInteger(o.to.idx) ? o.to.idx : st.length - 1;
+    if (st.length < 2 || !Number.isInteger(a) || !Number.isInteger(b)) return null;
     a = Math.max(0, Math.min(st.length - 1, a)); b = Math.max(0, Math.min(st.length - 1, b));
     if (a === b) return null;
     const dir = a < b ? 1 : -1, pts = [[+st[a].lat, +st[a].lon]], mids = [], breaks = [];
@@ -172,9 +175,23 @@
     }
     return {pts, mids, breaks};
   }
+  // one leg per pair of consecutive points (departure -> stops in between -> arrival)
+  // track: true when the leg follows tab 1's route (no curve is added to it)
   function routeLatLon(o) {
-    if (o.shape === "project") { const c = projectChain(o); if (c) return c; }
-    return {pts: [[o.from.lat, o.from.lon], [o.to.lat, o.to.lon]], mids: []};
+    const pts = [o.from, ...(o.vias || []), o.to], C = proj(), n = (C && C.stations && C.stations.length) || 0;
+    const legs = [];
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i], b = pts[i + 1];
+      if (o.shape === "project") {
+        // without stops in between, an unpicked end means "the start / end of tab 1's route" (as before)
+        const ia = Number.isInteger(a.idx) ? a.idx : i === 0 && pts.length === 2 ? 0 : null;
+        const ib = Number.isInteger(b.idx) ? b.idx : i + 2 === pts.length && pts.length === 2 ? n - 1 : null;
+        const c = projectChain(ia, ib);
+        if (c) { legs.push(Object.assign(c, {track: true})); continue; }
+      }
+      legs.push({pts: [[+a.lat, +a.lon], [+b.lat, +b.lon]], mids: [], breaks: [], track: false});
+    }
+    return legs;
   }
 
   // ------------------------------------------------------------ scene
@@ -221,15 +238,24 @@
     const coast = rings.filter(r => r.a >= 60 * s * s).map(r => smooth(r.q, true)).filter(Boolean).sort(bySize);
 
     // the route in whole-map coordinates
-    const R = routeLatLon(o);
-    let line = R.pts.map(([la, lo]) => [X(lo), Y(la)]);
-    const P0 = line[0], P1 = line[line.length - 1], dist = hyp(P0, P1);
-    if (o.shape === "curve-r" || o.shape === "curve-l") {
-      const sg = o.shape === "curve-r" ? 1 : -1, nx = -(P1[1] - P0[1]) / (dist || 1), ny = (P1[0] - P0[0]) / (dist || 1);
-      const C = [(P0[0] + P1[0]) / 2 + sg * nx * dist * 0.22, (P0[1] + P1[1]) / 2 + sg * ny * dist * 0.22];
-      line = []; for (let i = 0; i <= 64; i++) { const t = i / 64, u = 1 - t; line.push([u * u * P0[0] + 2 * u * t * C[0] + t * t * P1[0], u * u * P0[1] + 2 * u * t * C[1] + t * t * P1[1]]); }
-    }
-    const mids = R.mids.map(([la, lo]) => [X(lo), Y(la)]);
+    // legs joined into one line; cuts = indices the line must pass through (stops), vj = the stops in between
+    let line = [];
+    const cutsG = [], vj = [], midsLL = [], legs = routeLatLon(o);
+    legs.forEach((g, li) => {
+      let q = g.pts.map(([la, lo]) => [X(lo), Y(la)]);
+      if (!g.track && (o.shape === "curve-r" || o.shape === "curve-l")) {
+        const P0 = q[0], P1 = q[q.length - 1], dist = hyp(P0, P1);
+        const sg = o.shape === "curve-r" ? 1 : -1, nx = -(P1[1] - P0[1]) / (dist || 1), ny = (P1[0] - P0[0]) / (dist || 1);
+        const C = [(P0[0] + P1[0]) / 2 + sg * nx * dist * 0.22, (P0[1] + P1[1]) / 2 + sg * ny * dist * 0.22];
+        q = []; for (let i = 0; i <= 64; i++) { const t = i / 64, u = 1 - t; q.push([u * u * P0[0] + 2 * u * t * C[0] + t * t * P1[0], u * u * P0[1] + 2 * u * t * C[1] + t * t * P1[1]]); }
+      }
+      const base = line.length ? line.length - 1 : 0;
+      line = line.length ? line.concat(q.slice(1)) : q;
+      for (const k of g.breaks || []) cutsG.push(base + k);
+      midsLL.push(...(g.mids || []));
+      if (li + 1 < legs.length) { vj.push(line.length - 1); cutsG.push(line.length - 1); }
+    });
+    const mids = midsLL.map(([la, lo]) => [X(lo), Y(la)]);
     const bb = pts => { let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity; for (const [x, y] of pts) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } return [x0, x1, y0, y1]; };
 
     // where things sit: same 3x3 grid as tab 4
@@ -253,7 +279,7 @@
 
     const cap = 64 * s * o.size, gap = 11 * s * o.size;
     const hand = t => o.style !== "font" && drawable(t);
-    const labels = [o.from.name, o.to.name].map(t => String(t || "").trim()).map(t => ({text: t, hand: hand(t), tw: t ? measure(t, cap, gap, hand(t)) : 0, th: cap}));
+    const labels = [o.from.name, ...(o.vias || []).map(v => v.name), o.to.name].map(t => String(t || "").trim()).map(t => ({text: t, hand: hand(t), tw: t ? measure(t, cap, gap, hand(t)) : 0, th: cap}));
 
     const sc = {W, H, s, z, cap, coast: [], final: [], route: [], labels};
     let fin = [], T = p => p;
@@ -301,15 +327,24 @@
     let rl = line.map(T);
     // "선 다듬기": drop the small wiggles of a real track (bigger simplify step), then round the corners off
     // each stop-to-stop piece separately, so the line still passes through every stop
-    const sm = +o.smooth || 0, cuts = o.shape === "project" && R.breaks ? R.breaks : [], pieces = [];
-    let from = 0; for (const k of cuts.concat([rl.length - 1])) { pieces.push(rl.slice(from, k + 1)); from = k; }
-    rl = pieces.map(q => q.length > 2 ? chaikinOpen(dp(q, [0.8, 12, 32][sm] * s), sm ? 5 : 2) : q)
-      .reduce((acc, q, i) => i ? acc.concat(q.slice(1)) : q, []);
-    rl = resample(rl, 2 * s);
+    const sm = +o.smooth || 0, cuts = [...new Set(cutsG)].sort((a, b) => a - b), pieces = [], pend = [];
+    let from = 0;
+    for (const k of cuts.concat([rl.length - 1])) { if (k <= from) continue; pieces.push(rl.slice(from, k + 1)); pend.push(k); from = k; }
+    if (!pieces.length) { pieces.push(rl.slice()); pend.push(rl.length - 1); }
+    let acc = []; const endAt = {};
+    pieces.forEach((q, i) => {
+      q = q.length > 2 ? chaikinOpen(dp(q, [0.8, 12, 32][sm] * s), sm ? 5 : 2) : q;
+      acc = i ? acc.concat(q.slice(1)) : q.slice(); endAt[pend[i]] = acc.length - 1;
+    });
+    const pre = withLen(acc);
+    // stops in between: exact spot on the line and how far along it they are (0..1)
+    sc.vias = vj.map(j => { const ix = endAt[j] != null ? endAt[j] : 0; return {p: acc[ix].slice(), at: pre.c[ix] / (pre.len || 1)}; });
+    rl = resample(acc, 2 * s);
     const A0 = rl[0], A1 = rl[rl.length - 1];
     const plain = withLen(rl);
     sc.mids = opt.stops ? mids.map(T).map(m => { let bi = 0, bd = Infinity; rl.forEach((p, i) => { const d = hyp(p, m); if (d < bd) { bd = d; bi = i; } }); return {p: m, at: plain.c[bi] / (plain.len || 1)}; }) : [];
     sc.ends = [A0, A1];
+    const anchors = [A0, ...sc.vias.map(v => v.p), A1];
 
     // names next to the dots, clear of the coast, the route and each other
     const coastPts = [].concat(...(z === 1 ? coast : fin)), taken = [];
@@ -328,7 +363,7 @@
           let hc = 0, hr = 0;
           for (const [x, y] of coastPts) if (inBox(x, y)) hc++;
           for (const [x, y] of rl) if (inBox(x, y)) hr++;
-          for (const e of sc.ends) if (inBox(e[0], e[1])) hr += 20;
+          for (const e of anchors) if (inBox(e[0], e[1])) hr += 20;
           let ov = 0; for (const b of taken) if (tx < b[2] + m && tx + tw > b[0] - m && ty < b[3] + m && ty + th > b[1] - m) ov++;
           let off = 0; if (frame) off = Math.max(0, -tx) + Math.max(0, tx + tw - W) + Math.max(0, -ty) + Math.max(0, ty + th - H);
           const cost = ov * 1e7 + hr * 4000 + hc * 1000 + off * 60 / s + g * 0.6 + di * 12;
@@ -338,9 +373,11 @@
       taken.push([out.tx, out.ty, out.tx + tw, out.ty + th]);
       return out;
     };
-    labels.forEach((L, i) => { if (!L.text) return; Object.assign(L, spot(sc.ends[i], L)); });
+    // ends first (they matter most), then the stops in between
+    const order = labels.length > 2 ? [0, labels.length - 1, ...labels.map((_, i) => i).slice(1, -1)] : [0, 1];
+    for (const i of order) { const L = labels[i]; if (L.text) Object.assign(L, spot(anchors[i], L)); }
     if (z === 1) {
-      const extra = [A0, A1].flatMap(p => [[p[0] - 12 * s, p[1] - 12 * s], [p[0] + 12 * s, p[1] + 12 * s]]);
+      const extra = anchors.flatMap(p => [[p[0] - 12 * s, p[1] - 12 * s], [p[0] + 12 * s, p[1] + 12 * s]]);
       for (const L of labels) if (L.text) extra.push([L.tx, L.ty], [L.tx + L.tw, L.ty + L.th]);
       sc.fit = fitTo(...bb([].concat(...coast, rl, extra)));
     }
@@ -427,8 +464,9 @@
       const k = Math.min(1, (u - m.at) * R.len / (24 * s));
       ctx.beginPath(); ctx.arc(m.p[0], m.p[1], 5 * s * k, 0, 2 * Math.PI); ctx.fill();
     }
-    // 3. departure and arrival dots
-    for (const [P, t0] of [[sc.ends[0], tm.t0], [sc.ends[1], tm.te]]) {
+    // 3. departure, stops in between (pop as the line reaches them) and arrival dots
+    const reach = (sc.vias || []).map(m => tm.tl + easeInv(m.at) * (tm.te - tm.tl));
+    for (const [P, t0] of [[sc.ends[0], tm.t0], ...(sc.vias || []).map((m, i) => [m.p, reach[i]]), [sc.ends[1], tm.te]]) {
       const k = pop(t, t0); if (!k) continue;
       ctx.beginPath(); ctx.arc(P[0], P[1], 8 * s * k, 0, 2 * Math.PI); ctx.fill();
     }
@@ -441,7 +479,8 @@
     ctx.strokeStyle = ctx.fillStyle = "#fff";
     sc.labels.forEach((L, i) => {
       if (!L.text) return;
-      const w = Math.min(1, (t - (i ? tm.te + 0.25 : tm.t0 + 0.25)) / 1.0); if (w <= 0) return;
+      const at = i === 0 ? tm.t0 : i === sc.labels.length - 1 ? tm.te : reach[i - 1];
+      const w = Math.min(1, (t - (at + 0.25)) / 1.0); if (w <= 0) return;
       if (L.hand) {
         ctx.lineWidth = lw * 4.4 * s * Math.max(0.7, Math.min(1.4, sc.cap / (64 * s)));
         const S = L.strokes[v], tot = S.reduce((a, b) => a + b.len, 0); let budget = w * tot;
@@ -468,10 +507,10 @@
   async function ensureScene() {
     const [W, H] = dims(), fc = RS.fonts ? JSON.stringify(RS.fonts.conf()) : "";
     const chain = opt.shape === "project" ? JSON.stringify(routeLatLon(opt)) : "";
-    const key = JSON.stringify([opt.from, opt.to, opt.shape, opt.zoom, opt.zmode, opt.place, opt.size, opt.style, opt.stops, opt.smooth, fc, chain, W, H]);
+    const key = JSON.stringify([opt.from, opt.vias, opt.to, opt.shape, opt.zoom, opt.zmode, opt.place, opt.size, opt.style, opt.stops, opt.smooth, fc, chain, W, H]);
     if (scene && key === sceneKey) return scene;
     if (!land) { land = await RS.neLayer("land", m => status(m)); status(""); }
-    for (const t of [opt.from.name, opt.to.name]) {
+    for (const t of [opt.from.name, ...opt.vias.map(v => v.name), opt.to.name]) {
       if (!t || (opt.style !== "font" && drawable(t))) continue;
       if (RS.fonts) await RS.fonts.ensure(t);
       if (document.fonts) await document.fonts.load(fontCss(64 * H / 1080 * opt.size, t), t).catch(() => []);
@@ -601,6 +640,85 @@
       $(id).innerHTML = `<option value="">— 1번 탭 정차 지점에서 고르기 —</option>` +
         st.map((s, i) => `<option value="${i}"${opt[end].idx === i ? " selected" : ""}>${i + 1}. ${String(s.ko || s.en || s.id).replace(/</g, "&lt;")}</option>`).join("");
     }
+    renderVias();
+  }
+  // ---- stops in between (경유지)
+  const esc = v => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const stName = s => String(s.en || s.ko || "").toUpperCase();
+  // tab 1's stops -> one row each: first = departure, last = arrival, the rest = stops in between.
+  // Done automatically whenever tab 1's stop list changes (force: the button, even if it has not changed).
+  function syncFromTab1(force) {
+    const C = proj(), st = (C && C.stations) || [];
+    if (st.length < 2) return false;
+    const sig = st.map(s => [s.id, s.ko, s.en, s.lat, s.lon].join(":")).join("|");
+    if (!force && sig === opt.sig) return true;
+    const pick = (s, j) => ({name: stName(s), lat: +s.lat, lon: +s.lon, idx: j});
+    opt.sig = sig;
+    opt.from = Object.assign({}, opt.from, pick(st[0], 0));
+    opt.to = Object.assign({}, opt.to, pick(st[st.length - 1], st.length - 1));
+    opt.vias = st.slice(1, -1).map((s, j) => Object.assign({}, VIA, pick(s, j + 1)));
+    save(opt); fill(); stationLists();
+    status(`1번 탭 정차 지점 ${st.length}곳으로 채웠습니다 (출발 1 · 경유지 ${st.length - 2} · 도착 1). 각 항목에서 다른 지점으로 바꾸거나 경유지를 뺄 수 있습니다.`, "ok");
+    return true;
+  }
+  function renderVias() {
+    const box = $("rmVias"); if (!box) return;
+    const C = proj(), st = (C && C.stations) || [], n = opt.vias.length;
+    box.innerHTML = opt.vias.map((v, i) => `
+      <div class="via" data-i="${i}" style="margin-top:10px;padding-left:12px;border-left:3px solid #8fb39a">
+        <div class="g3">
+          <label class="f">경유지 ${i + 1} 이름 (비우면 점만 찍힘)<input type="text" class="vName" value="${esc(v.name)}"></label>
+          <label class="f">위도<input type="number" class="vLat" step="0.0001" value="${esc(v.lat)}"></label>
+          <label class="f">경도<input type="number" class="vLon" step="0.0001" value="${esc(v.lon)}"></label>
+        </div>
+        <div class="bar">
+          <select class="vSt" style="width:240px"><option value="">— 1번 탭 정차 지점에서 고르기 —</option>${
+            st.map((s, j) => `<option value="${j}"${v.idx === j ? " selected" : ""}>${j + 1}. ${esc(s.ko || s.en || s.id)}</option>`).join("")}</select>
+          <input type="text" class="vQ" placeholder="장소 이름으로 좌표 찾기" style="width:200px">
+          <button class="small vFind">찾기</button>
+          <button class="small vUp"${i ? "" : " disabled"} title="위로">↑</button>
+          <button class="small vDown"${i + 1 < n ? "" : " disabled"} title="아래로">↓</button>
+          <button class="small vDel">삭제</button>
+        </div>
+      </div>`).join("");
+  }
+  function bindVias() {
+    const box = $("rmVias"), at = e => { const d = e.target.closest(".via"); return d ? +d.dataset.i : -1; };
+    box.addEventListener("input", e => { const i = at(e); if (i < 0 || !e.target.classList.contains("vName")) return; opt.vias[i].name = e.target.value; changed(); });
+    box.addEventListener("change", e => {
+      const i = at(e); if (i < 0) return; const v = opt.vias[i], c = e.target.classList;
+      if (c.contains("vLat") || c.contains("vLon")) {
+        const x = parseFloat(e.target.value); if (!isFinite(x)) return;
+        if (c.contains("vLat")) v.lat = Math.max(20, Math.min(50, x)); else v.lon = Math.max(120, Math.min(155, x));
+        v.idx = null; renderVias(); changed();
+      } else if (c.contains("vSt")) {
+        const j = e.target.value === "" ? null : +e.target.value, s = j === null ? null : proj().stations[j];
+        v.idx = j; if (s) Object.assign(v, {lat: +s.lat, lon: +s.lon, name: stName(s)});
+        renderVias(); changed();
+      }
+    });
+    box.addEventListener("click", async e => {
+      const i = at(e), c = e.target.classList; if (i < 0 || e.target.tagName !== "BUTTON") return;
+      if (c.contains("vDel")) opt.vias.splice(i, 1);
+      else if (c.contains("vUp") && i > 0) opt.vias.splice(i - 1, 0, opt.vias.splice(i, 1)[0]);
+      else if (c.contains("vDown") && i + 1 < opt.vias.length) opt.vias.splice(i + 1, 0, opt.vias.splice(i, 1)[0]);
+      else if (c.contains("vFind")) {
+        const q = e.target.closest(".via").querySelector(".vQ").value.trim(); if (!q) return;
+        try {
+          status("좌표 찾는 중…"); const [la, lo] = await RS.nominatim(q);
+          Object.assign(opt.vias[i], {lat: +la.toFixed(5), lon: +lo.toFixed(5), idx: null});
+          status(`찾았습니다: ${q} → ${la.toFixed(4)}, ${lo.toFixed(4)}`, "ok");
+        } catch (err) { status(err.message, "error"); return; }
+      } else return;
+      renderVias(); changed();
+    });
+    $("rmViaAdd").onclick = () => {
+      const last = opt.vias.length ? opt.vias[opt.vias.length - 1] : opt.from;
+      opt.vias.push(Object.assign({}, VIA, {lat: +((+last.lat + +opt.to.lat) / 2).toFixed(5), lon: +((+last.lon + +opt.to.lon) / 2).toFixed(5)}));
+      renderVias(); changed();
+    };
+    $("rmViaAll").onclick = () => { if (!syncFromTab1(true)) status("1번 탭에 정차 지점이 2곳 이상 있어야 합니다.", "warn"); };
+    $("rmViaClear").onclick = () => { opt.vias = []; renderVias(); changed(); };
   }
   function fill() {
     for (const [p, end] of [["rmFrom", "from"], ["rmTo", "to"]]) {
@@ -635,6 +753,12 @@
       <section>
         <h2>경로 지도 영상 <small>지명 소개의 일본 지도 윤곽선 → 출발 점 → 이동하는 선 → 도착 점</small></h2>
         ${end("rmFrom", "출발")}
+        <div id="rmVias"></div>
+        <div class="bar" style="margin-top:10px">
+          <button id="rmViaAdd" class="small">+ 경유지 추가</button>
+          <button id="rmViaAll" class="small">1번 탭 정차 지점으로 다시 채우기</button>
+          <button id="rmViaClear" class="small">경유지 모두 지우기</button>
+        </div>
         <div style="height:10px"></div>
         ${end("rmTo", "도착")}
         <div class="g4" style="margin-top:12px">
@@ -659,7 +783,7 @@
           <label class="check"><input type="checkbox" id="rmStops"> 중간 정차 지점 표시 (1번 탭 경로일 때)</label>
           <label class="check"><input type="checkbox" id="rmBoil"> 선 떨림 (손그림 느낌)</label>
         </div>
-        <p class="hint">배경 지도는 '4. 지명 소개'와 같은 Natural Earth 윤곽선입니다. '1번 탭 경로 따라가기'는 1번 탭에서 만든 경로를 쓰며, 출발·도착을 정차 지점 목록에서 고르면 그 사이 구간만 그립니다 (Google 경로로 만든 구간은 실제 선로·도로 모양).</p>
+        <p class="hint">이 탭을 열면 1번 탭의 정차 지점이 자동으로 출발·경유지·도착 항목으로 하나씩 채워집니다 (1번 탭 경로가 바뀌었을 때만). 경유지: 출발과 도착 사이에 거쳐 가는 곳을 순서대로 넣으면 선이 그 점들을 차례로 지나가고, 선이 닿을 때 점과 이름이 나타납니다. '1번 탭 경로 따라가기'에서는 경유지를 1번 탭 정차 지점에서 고르면 그 구간의 실제 경로를 따라갑니다 (직접 좌표를 넣은 구간은 직선).<br>배경 지도는 '4. 지명 소개'와 같은 Natural Earth 윤곽선입니다. '1번 탭 경로 따라가기'는 1번 탭에서 만든 경로를 쓰며, 출발·도착을 정차 지점 목록에서 고르면 그 사이 구간만 그립니다 (Google 경로로 만든 구간은 실제 선로·도로 모양).</p>
       </section>
       <section>
         <canvas id="rmCanvas" style="width:100%;display:block;border-radius:6px;background:#263a2c"></canvas>
@@ -673,7 +797,7 @@
         <div id="rmStatus" style="white-space:pre-wrap;margin-top:10px;font-size:12.5px"></div>
       </section>`;
     ($("t4") || $("t3")).after(tab);
-    fill();
+    fill(); renderVias(); bindVias();
     for (const [p, e] of [["rmFrom", "from"], ["rmTo", "to"]]) {
       $(p + "Name").addEventListener("input", ev => { opt[e].name = ev.target.value; changed(); });
       const num = (id, k, lo, hi) => $(id).addEventListener("change", ev => { const v = parseFloat(ev.target.value); if (isFinite(v)) { opt[e][k] = Math.max(lo, Math.min(hi, v)); opt[e].idx = null; stationLists(); changed(); } });
@@ -715,7 +839,7 @@
     $("rmPlay").onclick = play;
     $("rmScrub").oninput = e => { playing = false; $("rmPlay").textContent = "▶ 재생"; preview(+e.target.value); };
     $("rmMp4").onclick = exportMp4; $("rmPng").onclick = exportPng;
-    b.addEventListener("click", () => { stationLists(); setTimeout(() => preview(cur || 99), 0); });
+    b.addEventListener("click", () => { syncFromTab1(false); stationLists(); setTimeout(() => preview(cur || 99), 0); });
     window.addEventListener("resize", () => { if (!tab.hidden) preview(cur); });
   }
   RS.mapRoute = {build, draw, times};
