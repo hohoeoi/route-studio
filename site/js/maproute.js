@@ -645,6 +645,22 @@
   // ---- stops in between (경유지)
   const esc = v => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
   const stName = s => String(s.en || s.ko || "").toUpperCase();
+  // tab 1's stops -> one row each: first = departure, last = arrival, the rest = stops in between.
+  // Done automatically whenever tab 1's stop list changes (force: the button, even if it has not changed).
+  function syncFromTab1(force) {
+    const C = proj(), st = (C && C.stations) || [];
+    if (st.length < 2) return false;
+    const sig = st.map(s => [s.id, s.ko, s.en, s.lat, s.lon].join(":")).join("|");
+    if (!force && sig === opt.sig) return true;
+    const pick = (s, j) => ({name: stName(s), lat: +s.lat, lon: +s.lon, idx: j});
+    opt.sig = sig;
+    opt.from = Object.assign({}, opt.from, pick(st[0], 0));
+    opt.to = Object.assign({}, opt.to, pick(st[st.length - 1], st.length - 1));
+    opt.vias = st.slice(1, -1).map((s, j) => Object.assign({}, VIA, pick(s, j + 1)));
+    save(opt); fill(); stationLists();
+    status(`1번 탭 정차 지점 ${st.length}곳으로 채웠습니다 (출발 1 · 경유지 ${st.length - 2} · 도착 1). 각 항목에서 다른 지점으로 바꾸거나 경유지를 뺄 수 있습니다.`, "ok");
+    return true;
+  }
   function renderVias() {
     const box = $("rmVias"); if (!box) return;
     const C = proj(), st = (C && C.stations) || [], n = opt.vias.length;
@@ -701,15 +717,7 @@
       opt.vias.push(Object.assign({}, VIA, {lat: +((+last.lat + +opt.to.lat) / 2).toFixed(5), lon: +((+last.lon + +opt.to.lon) / 2).toFixed(5)}));
       renderVias(); changed();
     };
-    $("rmViaAll").onclick = () => {
-      const C = proj(), st = (C && C.stations) || [], a = opt.from.idx, b = opt.to.idx;
-      if (!Number.isInteger(a) || !Number.isInteger(b) || !st[a] || !st[b]) { status("출발과 도착을 '1번 탭 정차 지점에서 고르기' 목록에서 먼저 골라 주세요.", "warn"); return; }
-      if (Math.abs(a - b) < 2) { status("출발과 도착 사이에 1번 탭 정차 지점이 없습니다.", "warn"); return; }
-      const d = a < b ? 1 : -1; opt.vias = [];
-      for (let j = a + d; j !== b; j += d) opt.vias.push(Object.assign({}, VIA, {lat: +st[j].lat, lon: +st[j].lon, idx: j, name: stName(st[j])}));
-      status(`경유지 ${opt.vias.length}곳을 넣었습니다. 필요 없는 곳은 '삭제'로 빼세요.`, "ok");
-      renderVias(); changed();
-    };
+    $("rmViaAll").onclick = () => { if (!syncFromTab1(true)) status("1번 탭에 정차 지점이 2곳 이상 있어야 합니다.", "warn"); };
     $("rmViaClear").onclick = () => { opt.vias = []; renderVias(); changed(); };
   }
   function fill() {
@@ -748,7 +756,7 @@
         <div id="rmVias"></div>
         <div class="bar" style="margin-top:10px">
           <button id="rmViaAdd" class="small">+ 경유지 추가</button>
-          <button id="rmViaAll" class="small">출발~도착 사이 1번 탭 정차 지점 모두 넣기</button>
+          <button id="rmViaAll" class="small">1번 탭 정차 지점으로 다시 채우기</button>
           <button id="rmViaClear" class="small">경유지 모두 지우기</button>
         </div>
         <div style="height:10px"></div>
@@ -775,7 +783,7 @@
           <label class="check"><input type="checkbox" id="rmStops"> 중간 정차 지점 표시 (1번 탭 경로일 때)</label>
           <label class="check"><input type="checkbox" id="rmBoil"> 선 떨림 (손그림 느낌)</label>
         </div>
-        <p class="hint">경유지: 출발과 도착 사이에 거쳐 가는 곳을 순서대로 넣으면 선이 그 점들을 차례로 지나가고, 선이 닿을 때 점과 이름이 나타납니다. '1번 탭 경로 따라가기'에서는 경유지를 1번 탭 정차 지점에서 고르면 그 구간의 실제 경로를 따라갑니다 (직접 좌표를 넣은 구간은 직선).<br>배경 지도는 '4. 지명 소개'와 같은 Natural Earth 윤곽선입니다. '1번 탭 경로 따라가기'는 1번 탭에서 만든 경로를 쓰며, 출발·도착을 정차 지점 목록에서 고르면 그 사이 구간만 그립니다 (Google 경로로 만든 구간은 실제 선로·도로 모양).</p>
+        <p class="hint">이 탭을 열면 1번 탭의 정차 지점이 자동으로 출발·경유지·도착 항목으로 하나씩 채워집니다 (1번 탭 경로가 바뀌었을 때만). 경유지: 출발과 도착 사이에 거쳐 가는 곳을 순서대로 넣으면 선이 그 점들을 차례로 지나가고, 선이 닿을 때 점과 이름이 나타납니다. '1번 탭 경로 따라가기'에서는 경유지를 1번 탭 정차 지점에서 고르면 그 구간의 실제 경로를 따라갑니다 (직접 좌표를 넣은 구간은 직선).<br>배경 지도는 '4. 지명 소개'와 같은 Natural Earth 윤곽선입니다. '1번 탭 경로 따라가기'는 1번 탭에서 만든 경로를 쓰며, 출발·도착을 정차 지점 목록에서 고르면 그 사이 구간만 그립니다 (Google 경로로 만든 구간은 실제 선로·도로 모양).</p>
       </section>
       <section>
         <canvas id="rmCanvas" style="width:100%;display:block;border-radius:6px;background:#263a2c"></canvas>
@@ -831,7 +839,7 @@
     $("rmPlay").onclick = play;
     $("rmScrub").oninput = e => { playing = false; $("rmPlay").textContent = "▶ 재생"; preview(+e.target.value); };
     $("rmMp4").onclick = exportMp4; $("rmPng").onclick = exportPng;
-    b.addEventListener("click", () => { stationLists(); setTimeout(() => preview(cur || 99), 0); });
+    b.addEventListener("click", () => { syncFromTab1(false); stationLists(); setTimeout(() => preview(cur || 99), 0); });
     window.addEventListener("resize", () => { if (!tab.hidden) preview(cur); });
   }
   RS.mapRoute = {build, draw, times};
