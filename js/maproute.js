@@ -143,6 +143,7 @@
     shape: "curve-r", zoom: "auto", zmode: "after", place: "cm", move: 3, hold: 1.5, res: "1920x1080", size: 1, style: "auto",
     boil: true, dot: "#ffffff", line: "#ffffff", dash: false, head: true, stops: true, smooth: 0,
     feaOn: false, fea: 80,                     // soft edge around the whole picture, px at 1080p
+    pref: false,                               // prefecture borders (현 경계선)
     vias: [],                                  // stops in between: [{name, lat, lon, idx}] (idx = tab 1 stop, or null)
   };
   const VIA = {name: "", lat: 0, lon: 0, idx: null};
@@ -286,6 +287,7 @@
     let fin = [], T = p => p;
     if (z === 1) {
       sc.fit = null;                           // set after the labels are placed (the box includes them)
+      if (o.pref && PREF) sc.pref = RS.prefs.build(PREF, X, Y, smooth, null, null);
     } else {
       const fit = fitTo(...japan), zs = full * z, c = [(rx0 + rx1) / 2, (ry0 + ry1) / 2];
       const pF = [fit.ox + fit.f * c[0], fit.oy + fit.f * c[1]];
@@ -314,6 +316,7 @@
         flush();
       }
       fin.sort(bySize);
+      if (o.pref && PREF) sc.pref = RS.prefs.build(PREF, X, Y, smooth, T, inside);
       sc.fit = {f: 1, ox: 0, oy: 0}; sc.zoom = {fit, pF, A, c, zs, kEnd: zs / fit.f};
       sc.zd = 1.2 + 0.7 * Math.max(0, Math.log10(zs / fit.f) - 1);   // deeper zooms take a little longer
       sc.detail = !!detail;
@@ -387,6 +390,10 @@
     for (let v = 0; v < 3; v++) {
       sc.coast.push(coast.map((q, i) => withLen(wobble(q, 0.9 * s, 1000 * v + i + 1, true))));
       sc.final.push(fin.map((q, i) => withLen(wobble(q, 0.9 * s, 5000 + 1000 * v + i, closed(q)))));
+      if (sc.pref) {
+        (sc.prefC = sc.prefC || []).push(sc.pref.full.map((q, i) => withLen(wobble(q, 0.6 * s, 7000 + 1000 * v + i, false))));
+        (sc.prefF = sc.prefF || []).push(sc.pref.fin.map((q, i) => withLen(wobble(q, 0.6 * s, 8000 + 1000 * v + i, false))));
+      }
       const rw2 = wobble(rl, 0.7 * s, 9000 + 1000 * v, false); rw2[0] = A0.slice(); rw2[rw2.length - 1] = A1.slice();
       sc.route.push(withLen(rw2));
       labels.forEach((L, i) => {
@@ -452,6 +459,7 @@
       lw = Math.pow(sc.fit.f, -0.6);
       ctx.lineWidth = 4.2 * s * lw;
       for (const L of sc.coast[v]) stroke(ctx, L, p * L.len);
+      if (sc.prefC) RS.prefs.draw(ctx, sc.prefC[v], p, 2 * s * lw, 7 * s * lw);
     } else if (tm.anim && t < zEnd(sc)) {
       // scale grows geometrically (a 500x zoom would otherwise rush past everything in the first frames)
       const {fit, pF, A, kEnd, zs, c} = sc.zoom, e = ease((t - ZS) / (zEnd(sc) - ZS)), kz = Math.pow(kEnd, e), u = kEnd > 1 ? (kz - 1) / (kEnd - 1) : e;
@@ -462,6 +470,7 @@
       ctx.globalAlpha = 1 - fade;
       ctx.lineWidth = 4.2 * s * (Math.pow(fit.f, 0.4) * (1 - e) + e) / (fit.f * kz);
       for (const L of sc.coast[v]) stroke(ctx, L, p * L.len);
+      if (sc.prefC) RS.prefs.draw(ctx, sc.prefC[v], p, ctx.lineWidth * 0.48, ctx.lineWidth * 1.7);
       if (fade > 0) {                        // the detailed coastline (final-view coordinates) fades in near the end
         ctx.globalAlpha = fade;
         ctx.translate(c[0], c[1]); ctx.scale(1 / zs, 1 / zs); ctx.translate(-A[0], -A[1]);
@@ -472,6 +481,7 @@
     } else {
       ctx.lineWidth = 4.2 * s;
       for (const L of sc.final[v]) stroke(ctx, L, (tm.anim ? 1 : p) * L.len);
+      if (sc.prefF) RS.prefs.draw(ctx, sc.prefF[v], tm.anim ? 1 : p, 2 * s, 7 * s);
     }
     const dotCol = col(opt.dot, "#ffffff"), lineCol = col(opt.line, "#ffffff");
     // 2. the route draws on from departure to arrival
@@ -523,6 +533,7 @@
 
   // ------------------------------------------------------------ UI
   const FPS = 30;
+  let PREF = null;                            // prefecture border lines when "현 경계선" is on
   let land = null, scene = null, sceneKey = "", playing = false, t0 = 0, cur = 0, busy = false, cancel = false;
   const status = (m, k = "") => { const el = $("rmStatus"); el.textContent = m; el.dataset.kind = k; };
   const dims = () => opt.res.split("x").map(Number);
@@ -531,9 +542,11 @@
   async function ensureScene() {
     const [W, H] = dims(), fc = RS.fonts ? JSON.stringify(RS.fonts.conf()) : "";
     const chain = opt.shape === "project" ? JSON.stringify(routeLatLon(opt)) : "";
-    const key = JSON.stringify([opt.from, opt.vias, opt.to, opt.shape, opt.zoom, opt.zmode, opt.place, opt.size, opt.style, opt.stops, opt.smooth, fc, chain, W, H]);
+    const key = JSON.stringify([opt.from, opt.vias, opt.to, opt.shape, opt.zoom, opt.zmode, opt.place, opt.size, opt.style, opt.stops, opt.smooth, opt.pref, fc, chain, W, H]);
     if (scene && key === sceneKey) return scene;
     if (!land) { land = await RS.neLayer("land", m => status(m)); status(""); }
+    PREF = null;
+    if (opt.pref && RS.prefs) { try { PREF = await RS.prefs.load(m => status(m)); } catch (e) { status(e.message + " 현 경계선 없이 그립니다.", "warn"); } }
     for (const t of [opt.from.name, ...opt.vias.map(v => v.name), opt.to.name]) {
       if (!t || (opt.style !== "font" && drawable(t))) continue;
       if (RS.fonts) await RS.fonts.ensure(t);
@@ -752,7 +765,7 @@
     $("rmPlace").value = opt.place; $("rmMove").value = opt.move; $("rmHold").value = opt.hold; $("rmRes").value = opt.res;
     $("rmSize").value = opt.size; $("rmSizeVal").textContent = (+opt.size).toFixed(1) + "×"; $("rmStyle").value = opt.style;
     $("rmLine").value = opt.line; $("rmDot").value = opt.dot; $("rmDash").checked = opt.dash; $("rmHead").checked = opt.head;
-    $("rmStops").checked = opt.stops; $("rmBoil").checked = opt.boil; $("rmSmooth").value = String(opt.smooth || 0);
+    $("rmStops").checked = opt.stops; $("rmBoil").checked = opt.boil; $("rmPref").checked = !!opt.pref; $("rmSmooth").value = String(opt.smooth || 0);
     $("rmFeaOn").checked = !!opt.feaOn; $("rmFea").value = +opt.fea; $("rmFea").disabled = !opt.feaOn;
     $("rmFeaVal").textContent = (+opt.fea) + "px";
   }
@@ -808,6 +821,7 @@
           <label class="check"><input type="checkbox" id="rmHead"> 선 끝에 움직이는 점</label>
           <label class="check"><input type="checkbox" id="rmStops"> 중간 정차 지점 표시 (1번 탭 경로일 때)</label>
           <label class="check"><input type="checkbox" id="rmBoil"> 선 떨림 (손그림 느낌)</label>
+          <label class="check"><input type="checkbox" id="rmPref"> 현 경계선</label>
         </div>
         <div class="bar">
           <label class="check"><input type="checkbox" id="rmFeaOn"> 가장자리 페더</label>
@@ -866,6 +880,7 @@
     $("rmHead").onchange = e => { opt.head = e.target.checked; changed(); };
     $("rmStops").onchange = e => { opt.stops = e.target.checked; changed(); };
     $("rmBoil").onchange = e => { opt.boil = e.target.checked; changed(); };
+    $("rmPref").onchange = e => { opt.pref = e.target.checked; changed(); };
     $("rmFeaOn").onchange = e => { opt.feaOn = e.target.checked; fill(); changed(); };
     $("rmFea").oninput = e => { opt.fea = +e.target.value; fill(); changed(); };
     $("rmPlay").onclick = play;
