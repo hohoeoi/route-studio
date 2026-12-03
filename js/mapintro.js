@@ -3,7 +3,7 @@
 // a fixed-seed "boil" wobble switching at 10 fps, and the label written stroke by stroke in drawn capitals.
 (function (RS) {
   const $ = id => document.getElementById(id);
-  const DEF = {text: "SHIONOMISAKI", lat: 33.4366, lon: 135.7622, side: "auto", len: 70, shift: 0, dur: 6, res: "1920x1080", size: 1, place: "cm", boil: true, dot: "#ffffff", style: "auto", zoom: 1, zmode: "after"};
+  const DEF = {text: "SHIONOMISAKI", lat: 33.4366, lon: 135.7622, side: "auto", len: 70, shift: 0, dur: 6, res: "1920x1080", size: 1, place: "cm", boil: true, dot: "#ffffff", style: "auto", zoom: 1, zmode: "after", pref: false};
   const load = () => {
     try {
       const raw = JSON.parse(localStorage.getItem("rs.intro") || "{}");
@@ -256,6 +256,7 @@
     if (z === 1) {
       L = choose(pt, [].concat(...coast));
       sc.pt = pt;
+      if (o.pref && PREF) sc.pref = RS.prefs.build(PREF, X, Y, smooth, null, null);
       sc.fit = fitTo(...box([[L.tx, L.ty], [L.tx + tw, L.ty + th], [pt[0] - 10 * s, pt[1] - 10 * s], [pt[0] + 10 * s, pt[1] + 10 * s]]));
     } else {
       // zoom: the whole map as it is placed without zoom, then enlarged z times around the dot,
@@ -277,6 +278,7 @@
         flush();
       }
       fin.sort(bySize);
+      if (o.pref && PREF) sc.pref = RS.prefs.build(PREF, X, Y, smooth, T, inside);
       L = choose(A, [].concat(...fin));
       sc.pt = A; sc.fit = {f: 1, ox: 0, oy: 0}; sc.zoom = {fit, pF, A, kEnd: zs / fit.f};
     }
@@ -286,6 +288,10 @@
     for (let v = 0; v < 3; v++) {
       sc.coast.push(coast.map((q, i) => withLen(wobble(q, 0.9 * s, 1000 * v + i + 1, true))));
       sc.final.push(fin.map((q, i) => withLen(wobble(q, 0.9 * s, 5000 + 1000 * v + i, closed(q)))));
+      if (sc.pref) {
+        (sc.prefC = sc.prefC || []).push(sc.pref.full.map((q, i) => withLen(wobble(q, 0.6 * s, 7000 + 1000 * v + i, false))));
+        (sc.prefF = sc.prefF || []).push(sc.pref.fin.map((q, i) => withLen(wobble(q, 0.6 * s, 8000 + 1000 * v + i, false))));
+      }
       if (hand) sc.label.push(textStrokes(o.text, L.tx, L.ty, cap, gap).strokes.map((q, i) => withLen(wobble(resample(q, 1.5 * s), 0.4 * s, 77 + 1000 * v + i, false))));
     }
     return sc;
@@ -323,6 +329,7 @@
       lw = Math.pow(sc.fit.f, -0.6);          // a shrunk drawing keeps most of its line weight
       ctx.lineWidth = 4.2 * s * lw;
       for (const L of sc.coast[v]) stroke(ctx, L, p * L.len);
+      if (sc.prefC) RS.prefs.draw(ctx, sc.prefC[v], p, 2 * s * lw, 7 * s * lw);
     } else if (anim && t < ZE) {
       const {fit, pF, A, kEnd} = sc.zoom, e = ease((t - ZS) / (ZE - ZS)), kz = 1 + (kEnd - 1) * e;
       const P = [pF[0] + (A[0] - pF[0]) * e, pF[1] + (A[1] - pF[1]) * e];
@@ -331,11 +338,13 @@
       ctx.translate(fit.ox, fit.oy); ctx.scale(fit.f, fit.f);
       ctx.lineWidth = 4.2 * s * (Math.pow(fit.f, 0.4) * (1 - e) + e) / (fit.f * kz);   // same on-screen weight as before and after
       for (const L of sc.coast[v]) stroke(ctx, L, p * L.len);
+      if (sc.prefC) RS.prefs.draw(ctx, sc.prefC[v], p, ctx.lineWidth * 0.48, ctx.lineWidth * 1.7);
       ctx.restore();
       dotAt = P;
     } else {
       ctx.lineWidth = 4.2 * s;
       for (const L of sc.final[v]) stroke(ctx, L, (anim ? 1 : p) * L.len);
+      if (sc.prefF) RS.prefs.draw(ctx, sc.prefF[v], anim ? 1 : p, 2 * s, 7 * s);
     }
     // 2. dot pops (2.0 - 2.4 s)
     const d = (t - 2.0) / 0.4;
@@ -422,14 +431,17 @@
 
   // ------------------------------------------------------------ UI
   const FPS = 30;
+  let PREF = null;                            // prefecture border lines when "현 경계선" is on
   let land = null, scene = null, sceneKey = "", playing = false, t0 = 0, cur = 0, busy = false, cancel = false;
   const status = (m, k = "") => { const el = $("miStatus"); el.textContent = m; el.dataset.kind = k; };
   const dims = () => opt.res.split("x").map(Number);
 
   async function ensureScene() {
-    const [W, H] = dims(), fc = RS.fonts ? JSON.stringify(RS.fonts.conf()) : "", key = JSON.stringify([opt.text, opt.lat, opt.lon, opt.side, opt.len, opt.shift, opt.size, opt.place, opt.style, opt.zoom, opt.zmode, fc, W, H]);
+    const [W, H] = dims(), fc = RS.fonts ? JSON.stringify(RS.fonts.conf()) : "", key = JSON.stringify([opt.text, opt.lat, opt.lon, opt.side, opt.len, opt.shift, opt.size, opt.place, opt.style, opt.zoom, opt.zmode, opt.pref, fc, W, H]);
     if (scene && key === sceneKey) { scene.dur = opt.dur; return scene; }
     if (!land) { land = await RS.neLayer("land", m => status(m)); status(""); }
+    PREF = null;
+    if (opt.pref && RS.prefs) { try { PREF = await RS.prefs.load(m => status(m)); } catch (e) { status(e.message + " 현 경계선 없이 그립니다.", "warn"); } }
     if (!(opt.style !== "font" && drawable(opt.text))) {     // typed label: load its glyphs before measuring or drawing
       if (RS.fonts) await RS.fonts.ensure(opt.text);
       if (document.fonts) await document.fonts.load(fontCss(92 * H / 1080 * opt.size, opt.text), opt.text).catch(() => []);
@@ -530,7 +542,7 @@
   function fill() {
     $("miText").value = opt.text; $("miLat").value = opt.lat; $("miLon").value = opt.lon;
     $("miSide").value = opt.side; $("miDur").value = opt.dur; $("miRes").value = opt.res; $("miSize").value = opt.size;
-    $("miPlace").value = opt.place; $("miBoil").checked = opt.boil; $("miDot").value = opt.dot; $("miStyle").value = opt.style;
+    $("miPlace").value = opt.place; $("miBoil").checked = opt.boil; $("miPref").checked = !!opt.pref; $("miDot").value = opt.dot; $("miStyle").value = opt.style;
     $("miZoom").value = String(opt.zoom); $("miZmode").value = opt.zmode; $("miZmode").disabled = +opt.zoom === 1;
     $("miLen").value = opt.len; $("miShift").value = opt.shift;
     $("miLen").disabled = $("miShift").disabled = opt.side === "auto";
@@ -572,6 +584,7 @@
           <label class="f" style="width:170px">확대 방식<select id="miZmode"><option value="after">지도 그린 뒤 확대</option><option value="start">처음부터 확대</option></select></label>
           <label class="f" style="width:70px">점 색<input type="color" id="miDot" style="height:var(--h);padding:2px;width:100%"></label>
           <label class="check" style="align-self:flex-end;height:var(--h)"><input type="checkbox" id="miBoil"> 선 떨림 (손그림 느낌 · 끄면 선이 고정됨)</label>
+          <label class="check" style="align-self:flex-end;height:var(--h)"><input type="checkbox" id="miPref"> 현 경계선</label>
         </div>
         <p class="hint">일본 지도는 Natural Earth(퍼블릭 도메인)라 출처 표기 없이 수익 영상에 써도 됩니다. 영문 글자는 글꼴 없이 직접 그린 획이라 글꼴 라이선스 문제가 없습니다.
           한글·일본어는 '3. 글귀·영상 → 글꼴'에서 고른 글꼴과 굵기로 왼쪽부터 드러나게 표시됩니다.</p>
@@ -598,6 +611,7 @@
     $("miRes").onchange = e => { opt.res = e.target.value; changed(); };
     $("miPlace").onchange = e => { opt.place = e.target.value; changed(); };
     $("miBoil").onchange = e => { opt.boil = e.target.checked; changed(); };
+    $("miPref").onchange = e => { opt.pref = e.target.checked; changed(); };
     $("miDot").oninput = e => { opt.dot = e.target.value; changed(); };
     $("miStyle").onchange = e => { opt.style = e.target.value; changed(); };
     $("miZoom").onchange = e => { opt.zoom = +e.target.value; fill(); changed(); };
