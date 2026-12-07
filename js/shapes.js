@@ -1,5 +1,6 @@
 // ---------------------------------------------------------------- 6. shapes: circles, boxes and lines drawn on screen,
 // clean or hand-drawn, solid or dashed, any colour and width, with an optional boil (hand-drawn jitter).
+// The 반원 화살표 (half-circle arrow) is a semicircle from where the drag starts to where it ends, with a filled head.
 // Exported as an animated draw-on clip (MP4 on black / PNG sequence with transparency) or one transparent PNG.
 (function (RS) {
   const $ = id => document.getElementById(id);
@@ -96,7 +97,8 @@
   }
 
   // ------------------------------------------------------------ state
-  // shape: {type: circle|rect|line, x0, y0, x1, y1 (0..1 of the frame), dash, color, width (px at 1080p), hand, boil, seed}
+  // shape: {type: circle|rect|line|arc, x0, y0, x1, y1 (0..1 of the frame), dash, color, width (px at 1080p), hand, boil, seed}
+  // arc: start (x0, y0) -> arrow tip (x1, y1); bulges to the left of the travel direction (up when drawn left to right), flip = other side
   const STYLE = {dash: false, color: "#ffffff", width: 8, hand: true, boil: true};
   const DEF = {res: "1920x1080", draw: 1.5, hold: 2, order: "seq", style: STYLE, shapes: []};
   const load = () => {
@@ -109,9 +111,21 @@
 
   // ------------------------------------------------------------ geometry (pixels at W x H)
   // one shape -> list of strokes (point lists); hand-drawn adds overshoot, uneven radius and slight bowing
+  // half circle through start and tip; dev(u) bends the radius a little for the hand-drawn look (0 at both ends)
+  function arcPts(sh, W, H, dev = () => 0, n = 96) {
+    const x0 = sh.x0 * W, y0 = sh.y0 * H, x1 = sh.x1 * W, y1 = sh.y1 * H, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    const R = Math.hypot(x1 - x0, y1 - y0) / 2 || 1, fa = Math.atan2(y0 - cy, x0 - cx), sg = sh.flip ? -1 : 1, out = [];
+    for (let i = 0; i <= n; i++) { const u = i / n, th = fa + sg * Math.PI * u, k = R * (1 + dev(u)); out.push([cx + k * Math.cos(th), cy + k * Math.sin(th)]); }
+    return out;
+  }
   function strokesOf(sh, W, H) {
     const s = H / 1080, r = rng(sh.seed || 1), x0 = sh.x0 * W, y0 = sh.y0 * H, x1 = sh.x1 * W, y1 = sh.y1 * H;
     const jit = v => (r() - 0.5) * 2 * v;
+    if (sh.type === "arc") {
+      if (!sh.hand) return [arcPts(sh, W, H)];
+      const b1 = jit(0.05), b2 = jit(0.025), ph = r() * 6.28;
+      return [arcPts(sh, W, H, u => Math.sin(Math.PI * u) * (b1 + b2 * Math.sin(2 * Math.PI * u + ph)))];
+    }
     if (sh.type === "line") {
       const a = [x0, y0], b = [x1, y1], L = hyp(a, b) || 1, n = [-(b[1] - a[1]) / L, (b[0] - a[0]) / L];
       if (!sh.hand) return [[a, b]];
@@ -150,6 +164,19 @@
     }
     return out;
   }
+  // arrow head on the end of a stroke: the stroke stops inside the head so its round cap does not poke out of the tip
+  function headLen(lw, s) { return lw * 3.6 + 14 * s; }
+  function arrowize(L, hl) {
+    const at = d => { let i = 1; while (i < L.p.length - 1 && L.c[i] < d) i++; const f = (d - L.c[i - 1]) / ((L.c[i] - L.c[i - 1]) || 1); return [L.p[i - 1][0] + f * (L.p[i][0] - L.p[i - 1][0]), L.p[i - 1][1] + f * (L.p[i][1] - L.p[i - 1][1])]; };
+    hl = Math.min(hl, L.len * 0.4);
+    const tip = L.p[L.p.length - 1], back = at(L.len - hl), d = hyp(tip, back) || 1, u = [(tip[0] - back[0]) / d, (tip[1] - back[1]) / d], n = [-u[1], u[0]];
+    const base = [tip[0] - u[0] * hl, tip[1] - u[1] * hl], hw = hl * 0.62, cut = L.len - hl * 0.6, q = [];
+    for (let i = 0; i < L.p.length && L.c[i] < cut; i++) q.push(L.p[i]);
+    q.push(at(cut));
+    const T = withLen(q);
+    T.head = {base, pts: [tip, [base[0] + n[0] * hw, base[1] + n[1] * hw], [base[0] - n[0] * hw, base[1] - n[1] * hw]]};
+    return T;
+  }
   // 3 boil variants per shape (one when the jitter is off)
   function build(W, H) {
     const s = H / 1080;
@@ -158,9 +185,18 @@
       const base = strokesOf(sh, W, H), lw = sh.width * s, amp = sh.boil ? 0.6 * s + lw * 0.07 : 0;
       const vars = [];
       for (let v = 0; v < (sh.boil ? 3 : 1); v++)
-        vars.push(base.map((q, j) => withLen(resample(wobble(resample(q, 10 * s), amp, (sh.seed || 1) * 31 + v * 1000 + j * 7), 2 * s))));
+        vars.push(base.map((q, j) => {
+          const L = withLen(resample(wobble(resample(q, 10 * s), amp, (sh.seed || 1) * 31 + v * 1000 + j * 7), 2 * s));
+          return sh.type === "arc" ? arrowize(L, headLen(lw, s)) : L;
+        }));
       return {sh, lw, vars, len: vars[0].reduce((a, b) => a + b.len, 0)};
     });
+  }
+  // area a shape covers, 0..1 of the frame (for the selection box)
+  function bbox(sh, W, H) {
+    if (sh.type !== "arc") return [Math.min(sh.x0, sh.x1), Math.min(sh.y0, sh.y1), Math.max(sh.x0, sh.x1), Math.max(sh.y0, sh.y1)];
+    const p = arcPts(sh, W, H, undefined, 48), xs = p.map(q => q[0] / W), ys = p.map(q => q[1] / H);
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
   }
 
   // ------------------------------------------------------------ one frame
@@ -181,13 +217,21 @@
       ctx.strokeStyle = /^#[0-9a-f]{6}$/i.test(S.sh.color) ? S.sh.color : "#ffffff";
       ctx.lineWidth = S.lw;
       ctx.setLineDash(S.sh.dash ? [S.lw * 2.4, S.lw * 2.2] : []);
-      let budget = p * S.len;
+      const hd = L[0] && L[0].head, HS = 0.85;          // arrow: the line takes the first 85 %, then the head grows out of its end
+      let budget = (hd ? Math.min(1, p / HS) : p) * S.len;
       for (const q of L) { if (budget <= 0) break; stroke(ctx, q, budget); budget -= q.len; }
+      const hp = Math.min(1, Math.max(0, (p - HS) / (1 - HS)));
+      if (hd && hp > 0) {                                // head grows out of the stroke as the line arrives
+        const g = q => [hd.base[0] + (q[0] - hd.base[0]) * hp, hd.base[1] + (q[1] - hd.base[1]) * hp];
+        ctx.setLineDash([]); ctx.fillStyle = ctx.strokeStyle; ctx.lineWidth = S.lw * 0.3;
+        ctx.beginPath(); hd.pts.map(g).forEach((q, k) => (k ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]))); ctx.closePath();
+        ctx.fill(); ctx.stroke(); ctx.lineWidth = S.lw;
+      }
     });
     ctx.setLineDash([]);
     if (ui && sel >= 0 && opt.shapes[sel]) {            // selection box: preview only
-      const sh = opt.shapes[sel], s = H / 1080, pad = (sh.width / 2 + 10) * s;
-      const x0 = Math.min(sh.x0, sh.x1) * W - pad, y0 = Math.min(sh.y0, sh.y1) * H - pad, x1 = Math.max(sh.x0, sh.x1) * W + pad, y1 = Math.max(sh.y0, sh.y1) * H + pad;
+      const sh = opt.shapes[sel], s = H / 1080, pad = (sh.type === "arc" ? headLen(sh.width * s, s) * 0.6 : 0) + (sh.width / 2 + 10) * s, bb = bbox(sh, W, H);
+      const x0 = bb[0] * W - pad, y0 = bb[1] * H - pad, x1 = bb[2] * W + pad, y1 = bb[3] * H + pad;
       ctx.strokeStyle = "#e4664d"; ctx.lineWidth = 2 * s; ctx.setLineDash([8 * s, 6 * s]); ctx.strokeRect(x0, y0, x1 - x0, y1 - y0); ctx.setLineDash([]);
     }
     ctx.restore();
@@ -234,10 +278,11 @@
     const t = styleTarget();
     $("shDash").value = t.dash ? "dash" : "solid"; $("shColor").value = t.color; $("shWidth").value = t.width; $("shWidthVal").textContent = t.width + "px";
     $("shHand").checked = !!t.hand; $("shBoil").checked = !!t.boil;
-    const names = {circle: "원", rect: "네모", line: "선"};
+    const names = {circle: "원", rect: "네모", line: "선", arc: "반원 화살표"};
     $("shSelInfo").textContent = sel >= 0 && opt.shapes[sel] ? `선택한 도형: ${names[opt.shapes[sel].type]} ${sel + 1} (아래 설정이 이 도형에 바로 적용됩니다)` : "선택한 도형 없음: 아래 설정은 새로 그릴 도형에 적용됩니다";
     $("shDel").disabled = !(sel >= 0 && opt.shapes[sel]);
-    for (const k of ["circle", "rect", "line", "select"]) $("shT_" + k).setAttribute("aria-pressed", tool === k);
+    $("shFlip").hidden = !(sel >= 0 && opt.shapes[sel] && opt.shapes[sel].type === "arc");
+    for (const k of ["circle", "rect", "line", "arc", "select"]) $("shT_" + k).setAttribute("aria-pressed", tool === k);
   }
   function setStyle(k, v) { styleTarget()[k] = v; if (sel >= 0) opt.style[k] = v; changed(); }
 
@@ -246,7 +291,10 @@
     const [W, H] = dims(), tol = 18 / Math.min(W, H) * 1080 / 1080 * 0.02 + 0.015;
     for (let i = opt.shapes.length - 1; i >= 0; i--) {
       const s = opt.shapes[i];
-      if (s.type === "line") {
+      if (s.type === "arc") {
+        const q = arcPts(s, W, H, undefined, 48);
+        if (q.some(v => hyp(p, [v[0] / W, v[1] / H]) < tol)) return i;
+      } else if (s.type === "line") {
         const a = [s.x0, s.y0], b = [s.x1, s.y1], ab = [b[0] - a[0], b[1] - a[1]], L2 = ab[0] ** 2 + ab[1] ** 2 || 1e-9;
         const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / L2));
         if (hyp(p, [a[0] + ab[0] * t, a[1] + ab[1] * t]) < tol) return i;
@@ -276,7 +324,8 @@
       const p = pt(e), s = opt.shapes[sel]; if (!s) return;
       if (drag.draw) {
         s.x1 = p[0]; s.y1 = p[1];
-        if (e.shiftKey && s.type !== "line") {           // Shift: perfect circle / square
+        if (s.type === "arc") s.flip = e.shiftKey;        // Shift: bulge to the other side
+        else if (e.shiftKey && s.type !== "line") {           // Shift: perfect circle / square
           const [W, H] = dims(), d = Math.max(Math.abs(s.x1 - s.x0) * W, Math.abs(s.y1 - s.y0) * H);
           s.x1 = s.x0 + Math.sign(s.x1 - s.x0 || 1) * d / W; s.y1 = s.y0 + Math.sign(s.y1 - s.y0 || 1) * d / H;
         }
@@ -368,18 +417,20 @@
     const tab = document.createElement("div"); tab.className = "tab"; tab.id = "t6"; tab.hidden = true;
     tab.innerHTML = `
       <section>
-        <h2>도형 그리기 <small>원 · 네모 · 선 — 손그림 느낌, 점선, 색, 굵기, 떨림</small></h2>
+        <h2>도형 그리기 <small>원 · 네모 · 선 · 반원 화살표 — 손그림 느낌, 점선, 색, 굵기, 떨림</small></h2>
         <div class="bar" style="margin-top:0">
           <span class="mono">그리기 도구</span>
           <button id="shT_circle" aria-pressed="false">◯ 원</button>
           <button id="shT_rect" aria-pressed="false">▢ 네모</button>
           <button id="shT_line" aria-pressed="false">╱ 선</button>
+          <button id="shT_arc" aria-pressed="false">↷ 반원 화살표</button>
           <button id="shT_select" aria-pressed="false">선택·이동</button>
           <span class="grow"></span>
+          <button id="shFlip" class="small" hidden>휘는 방향 바꾸기</button>
           <button id="shDel" class="small">선택한 도형 삭제</button>
           <button id="shClear" class="small">모두 지우기</button>
         </div>
-        <p class="hint">도구를 고른 뒤 아래 미리보기 화면에서 끌어서 그립니다. Shift 키를 누른 채 그리면 정원·정사각형이 됩니다. '선택·이동'으로 도형을 눌러 고르고 끌어서 옮길 수 있습니다.</p>
+        <p class="hint">도구를 고른 뒤 아래 미리보기 화면에서 끌어서 그립니다. Shift 키를 누른 채 그리면 정원·정사각형이 됩니다. 반원 화살표는 출발점에서 화살촉 끝까지 끌어서 그리고 왼쪽에서 오른쪽으로 끌면 위로 휘어집니다. Shift 키를 누르고 그리면 반대쪽으로 휩니다. '선택·이동'으로 도형을 눌러 고르고 끌어서 옮길 수 있습니다.</p>
         <p class="hint" id="shSelInfo" style="color:var(--ink)"></p>
         <div class="g4">
           <label class="f">선 종류<select id="shDash"><option value="solid">실선</option><option value="dash">점선</option></select></label>
@@ -410,7 +461,8 @@
         <div id="shStatus" style="white-space:pre-wrap;margin-top:10px;font-size:12.5px"></div>
       </section>`;
     ($("t5") || $("t4") || $("t3")).after(tab);
-    for (const k of ["circle", "rect", "line", "select"]) $("shT_" + k).onclick = () => { tool = k; if (k !== "select") sel = -1; $("shCanvas").style.cursor = k === "select" ? "move" : "crosshair"; changed(); };
+    $("shFlip").onclick = () => { const s = opt.shapes[sel]; if (s && s.type === "arc") { s.flip = !s.flip; changed(); } };
+    for (const k of ["circle", "rect", "line", "arc", "select"]) $("shT_" + k).onclick = () => { tool = k; if (k !== "select") sel = -1; $("shCanvas").style.cursor = k === "select" ? "move" : "crosshair"; changed(); };
     $("shDel").onclick = () => { if (sel >= 0) { opt.shapes.splice(sel, 1); sel = -1; changed(); } };
     $("shClear").onclick = () => { if (!opt.shapes.length) return; if (!confirm("그린 도형을 모두 지울까요?")) return; opt.shapes = []; sel = -1; changed(); };
     $("shDash").onchange = e => setStyle("dash", e.target.value === "dash");
@@ -435,6 +487,6 @@
     window.addEventListener("resize", () => { if (!tab.hidden) preview(); });
     fillSel();
   }
-  RS.shapes = {build, draw, strokesOf};
+  RS.shapes = {build, draw, strokesOf, bbox};
   mount();
 })(RS);
